@@ -4,6 +4,7 @@ name: Cast Branch Release Build
 # - With release signing secrets configured: signed `assembleFullRelease`.
 # - Without them: `assembleFullBenchmark`, the same R8-shrunk build but debug-signed so it installs.
 # Runs when this file changes (so pushing it kicks off a build) and on demand from the Actions tab.
+# The job summary lists the APK size and what takes the space, so the next shrink targets real numbers.
 
 on:
   push:
@@ -106,6 +107,20 @@ jobs:
           {
             echo "### Cast branch APK (${{ steps.signing.outputs.label }})"
             du -h androidApp/build/outputs/apk/full/${{ steps.signing.outputs.dir }}/*.apk
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Where the megabytes are: compressed size per top-level folder / native ABI folder, then the biggest files.
+      - name: APK size breakdown
+        run: |
+          apk=$(ls androidApp/build/outputs/apk/full/${{ steps.signing.outputs.dir }}/*.apk | head -1)
+          listing=$(unzip -lv "$apk" | awk '$1 ~ /^[0-9]+$/ && $8 != "" {print $3, $8}')
+          {
+            echo "### Size breakdown (compressed MB inside the APK)"
+            echo '```'
+            echo "$listing" | awk '{n=split($2,p,"/"); k=p[1]; if (p[1]=="lib" && n>2) k="lib/"p[2]; t[k]+=$1} END {for (k in t) printf "%8.1f MB  %s\n", t[k]/1048576, k}' | sort -rn | head -12
+            echo "--- 25 biggest files"
+            echo "$listing" | sort -rn | head -25 | awk '{printf "%8.1f MB  %s\n", $1/1048576, $2}'
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK (max compression)
