@@ -147,6 +147,13 @@ internal fun PlayerScreenRuntime.RenderCastOverlay() {
                     val url = sourceUrl
                     if (!alreadyCurrent && url != null) {
                         val startMs = if (session.isActive) session.positionMs else playbackSnapshot.positionMs
+                        // Force English audio onto the renderer as if it were the default track. Only needed
+                        // when the file has more than one audio track.
+                        val englishPosition = if (tracks.size > 1) {
+                            tracks.indexOfFirst { it.isEnglishAudio() }.takeIf { it >= 0 }
+                        } else {
+                            null
+                        }
                         engine.cast(
                             renderer,
                             CastMedia(
@@ -154,6 +161,8 @@ internal fun PlayerScreenRuntime.RenderCastOverlay() {
                                 headers = activeSourceHeaders.orEmpty(),
                                 title = castTitle(),
                                 startPositionMs = startMs,
+                                durationMs = playbackSnapshot.durationMs,
+                                preferredAudioPosition = englishPosition,
                             ),
                         )
                         shouldPlay = false
@@ -192,4 +201,17 @@ private fun PlayerScreenRuntime.castTitle(): String {
     } else {
         title
     }
+}
+
+private val ENGLISH_NAME = Regex("(?i)\\b(english|eng)\\b")
+
+/** True for an audio track tagged as English by language code (en, eng, en-US…) or by its label. */
+private fun AudioTrack.isEnglishAudio(): Boolean {
+    val rawLanguage: String? = language
+    val rawLabel: String? = label
+    val code = rawLanguage?.trim()?.lowercase().orEmpty()
+    if (code == "en" || code == "eng" || code == "english" || code.startsWith("en-") || code.startsWith("en_")) {
+        return true
+    }
+    return rawLabel?.let { ENGLISH_NAME.containsMatchIn(it) } == true
 }
