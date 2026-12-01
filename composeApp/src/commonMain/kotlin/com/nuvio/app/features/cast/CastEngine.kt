@@ -20,6 +20,13 @@ data class CastMedia(
     val headers: Map<String, String> = emptyMap(),
     val title: String,
     val startPositionMs: Long = 0L,
+    /** Total length when the player already knows it; renderers often don't report one for remuxed streams. */
+    val durationMs: Long = 0L,
+    /**
+     * 0-based position of the audio track to force on the renderer from the very first frame (e.g. the
+     * English track). Null leaves the renderer on whatever its default track is.
+     */
+    val preferredAudioPosition: Int? = null,
 )
 
 enum class CastStatus { Idle, Connecting, Playing, Paused, Buffering, Stopped, Error }
