@@ -2,6 +2,7 @@ package com.nuvio.app.features.cast
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -43,6 +45,11 @@ private const val DEFAULT_DLNA_FEATURES =
     "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 private val INSTANCE = listOf("InstanceID" to "0")
 private val AUDIO_ACTION = Regex("(?i)audio[_]?(track|stream)|^(set|select)audio$")
+
+/** Status polls use short timeouts so one slow answer never freezes the whole session. */
+private const val POLL_TIMEOUT_MS = 4_000
+private const val SEEK_HOLD_MS = 2_500L
+private const val REMUX_SEEK_DEBOUNCE_MS = 400L
 
 private class UpnpService(val type: String, val controlUrl: String, val scpdUrl: String?)
 
@@ -79,7 +86,8 @@ actual fun rememberCastEngine(): CastEngine {
  *
  * Audio track switching: if the renderer exposes a UPnP audio action it is used; otherwise the phone
  * remuxes the source to MKV with the chosen audio track ([MkvAudioRemuxer]) and recasts it from the
- * current position.
+ * current position. When the caller asks for a preferred audio track (e.g. English) the cast starts as
+ * that remux straight away, so the renderer never plays the wrong track first.
  */
 internal class UpnpCastEngine private constructor(private val appContext: Context) : CastEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -99,6 +107,7 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
     private var discoveryJob: Job? = null
     private var castJob: Job? = null
     private var pollJob: Job? = null
+    private var seekJob: Job? = null
 
     @Volatile
     private var activeDevice: UpnpDevice? = null
@@ -115,6 +124,33 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
 
     @Volatile
     private var remuxAudioIndex = 0
+
+    // Phone-side clock for the playback position. Many renderers never report RelTime (especially for a
+    // live remuxed MKV), so the position is tracked here and only corrected by the renderer when it
+    // reports something real.
+    private var estimateMs = 0L
+    private var estimateAt = 0L
+    private var estimatePlaying = false
+
+    @Volatile
+    private var seekHoldUntil = 0L
+
+    @Synchronized
+    private fun anchorPosition(ms: Long, playing: Boolean = false) {
+        estimateMs = ms.coerceAtLeast(0L)
+        estimateAt = SystemClock.elapsedRealtime()
+        estimatePlaying = playing
+    }
+
+    @Synchronized
+    private fun tickPosition(playing: Boolean, reportedMs: Long?): Long {
+        val now = SystemClock.elapsedRealtime()
+        val estimate = reportedMs ?: if (estimatePlaying) estimateMs + (now - estimateAt) else estimateMs
+        estimateMs = estimate.coerceAtLeast(0L)
+        estimateAt = now
+        estimatePlaying = playing
+        return estimateMs
+    }
 
     // ---------------------------------------------------------------- discovery
 
@@ -236,36 +272,65 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
         val device = devices[renderer.id] ?: return
         castJob?.cancel()
         pollJob?.cancel()
+        seekJob?.cancel()
         castJob = scope.launch {
             val previous = activeDevice
             if (previous != null && previous !== device) {
-                runCatching { control(previous.avTransport, "Stop", INSTANCE) }
+                runCatching { control(previous.avTransport, "Stop", INSTANCE, 3_000) }
             }
             activeDevice = device
             lastMedia = media
             remuxActive = false
             remuxOffsetMs = 0L
             remuxAudioIndex = 0
-            sessionState.value = CastSessionState(renderer = device.renderer, status = CastStatus.Connecting)
+            seekHoldUntil = 0L
+            anchorPosition(media.startPositionMs)
+            sessionState.value = CastSessionState(
+                renderer = device.renderer,
+                status = CastStatus.Connecting,
+                positionMs = media.startPositionMs,
+                durationMs = media.durationMs,
+            )
             try {
-                val (playUrl, mime) = prepare(media, device)
-                stopAndWait(device)
-                retrying {
-                    control(
-                        device.avTransport,
-                        "SetAVTransportURI",
-                        listOf(
-                            "InstanceID" to "0",
-                            "CurrentURI" to playUrl,
-                            "CurrentURIMetaData" to buildDidl(media.title, playUrl, mime),
-                        ),
-                    )
+                var started = false
+                val preferred = media.preferredAudioPosition
+                if (preferred != null && preferred >= 0 && !isHls(media.url)) {
+                    // Force the wanted audio track (English) as if it were the file's default: the renderer
+                    // is handed an MKV that carries only that track, from the very first frame.
+                    try {
+                        playRemux(device, media, preferred, media.startPositionMs, verify = true)
+                        started = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        remuxActive = false
+                        remuxOffsetMs = 0L
+                        remuxAudioIndex = 0
+                        sessionState.update {
+                            it.copy(notice = "Couldn't force that audio track, so the renderer plays its default one.")
+                        }
+                    }
                 }
-                retrying { control(device.avTransport, "Play", listOf("InstanceID" to "0", "Speed" to "1")) }
-                loadCapabilities(device)
-                // Always switchable: a UPnP audio action when the renderer has one, otherwise the MKV remux.
-                sessionState.update { it.copy(audioSwitchSupported = true) }
-                startPolling(device, media.startPositionMs)
+                if (!started) {
+                    val (playUrl, mime) = prepare(media, device)
+                    stopAndWait(device)
+                    retrying {
+                        control(
+                            device.avTransport,
+                            "SetAVTransportURI",
+                            listOf(
+                                "InstanceID" to "0",
+                                "CurrentURI" to playUrl,
+                                "CurrentURIMetaData" to buildDidl(media.title, playUrl, mime),
+                            ),
+                        )
+                    }
+                    retrying { control(device.avTransport, "Play", listOf("InstanceID" to "0", "Speed" to "1")) }
+                    // Always switchable: a UPnP audio action when the renderer has one, otherwise the MKV remux.
+                    sessionState.update { it.copy(status = CastStatus.Buffering, audioSwitchSupported = true) }
+                    startPolling(device, media.startPositionMs)
+                    scope.launch { runCatching { loadCapabilities(device) } }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -277,6 +342,8 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
             }
         }
     }
+
+    private fun isHls(url: String): Boolean = guessMimeFromUrl(url) == "application/vnd.apple.mpegurl"
 
     private fun prepare(media: CastMedia, device: UpnpDevice): Pair<String, String> {
         val uri = runCatching { URI(media.url) }.getOrNull()
@@ -343,17 +410,33 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
         control(device.avTransport, "Pause", INSTANCE)
     }
 
-    override fun seekTo(positionMs: Long) = act { device ->
+    override fun seekTo(positionMs: Long) {
+        val device = activeDevice ?: return
         val media = lastMedia
-        val target = positionMs.coerceAtLeast(0L)
-        if (remuxActive && media != null) {
-            // The remuxed MKV is a live stream with no byte ranges, so seeking restarts it at the new spot.
-            remuxCast(device, media, remuxAudioIndex, target)
-        } else {
-            sessionState.update { it.copy(positionMs = target) }
-            if (!trySeek(device, target) && media != null) {
-                // The renderer ignored or refused the seek: restart the stream from the phone at the new spot.
-                remuxCast(device, media, sessionState.value.audioTrackPosition ?: 0, target)
+        val knownDuration = media?.durationMs ?: 0L
+        var target = positionMs.coerceAtLeast(0L)
+        if (knownDuration > 0L) target = target.coerceAtMost(knownDuration)
+        // Show the new spot immediately and ignore stale renderer positions until it has really moved.
+        anchorPosition(target, playing = sessionState.value.status == CastStatus.Playing)
+        seekHoldUntil = SystemClock.elapsedRealtime() + SEEK_HOLD_MS
+        sessionState.update { it.copy(positionMs = target) }
+        seekJob?.cancel()
+        seekJob = scope.launch {
+            try {
+                if (remuxActive && media != null) {
+                    // The remuxed MKV is a live stream with no byte ranges, so seeking restarts it at the new
+                    // spot. A short wait lets quick repeated taps collapse into one restart.
+                    delay(REMUX_SEEK_DEBOUNCE_MS)
+                    remuxCast(device, media, remuxAudioIndex, target)
+                } else if (!trySeek(device, target) && media != null) {
+                    // The renderer ignored or refused the seek: restart the stream from the phone at the new spot.
+                    val audio = sessionState.value.audioTrackPosition ?: media.preferredAudioPosition ?: 0
+                    remuxCast(device, media, audio, target)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                sessionState.update { it.copy(notice = e.message) }
             }
         }
     }
@@ -366,6 +449,7 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
                     device.avTransport,
                     "Seek",
                     listOf("InstanceID" to "0", "Unit" to unit, "Target" to formatTime(targetMs)),
+                    POLL_TIMEOUT_MS,
                 )
             }.isSuccess
             if (!accepted) continue
@@ -377,8 +461,8 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
     }
 
     private fun readPositionMs(device: UpnpDevice): Long? = runCatching {
-        val rel = tag(control(device.avTransport, "GetPositionInfo", INSTANCE), "RelTime")
-        if (rel.isNullOrBlank() || rel == "NOT_IMPLEMENTED") null else parseTime(rel)
+        val rel = tag(control(device.avTransport, "GetPositionInfo", INSTANCE, POLL_TIMEOUT_MS), "RelTime")
+        if (rel.isNullOrBlank() || rel == "NOT_IMPLEMENTED") null else parseTime(rel).takeIf { it > 0L }
     }.getOrNull()
 
     override fun setVolume(percent: Int) = act { device ->
@@ -395,8 +479,9 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
     override fun selectAudioTrack(position: Int) {
         val device = activeDevice ?: return
         val action = device.audioAction
-        if (action == null) {
-            // No UPnP audio action: remux to MKV with the chosen track and continue from the current position.
+        if (action == null || remuxActive) {
+            // No UPnP audio action (or the renderer is playing a single-track remux): remux to MKV with the
+            // chosen track and continue from the current position.
             val media = lastMedia ?: return
             val resumeAt = sessionState.value.positionMs.coerceAtLeast(0L)
             remuxCast(device, media, position, resumeAt)
@@ -423,13 +508,15 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
      * The remux is produced on demand by [CastProxyServer] when the renderer fetches the URL.
      */
     private fun remuxCast(device: UpnpDevice, media: CastMedia, audioIndex: Int, startMs: Long) {
-        if (guessMimeFromUrl(media.url) == "application/vnd.apple.mpegurl") {
+        if (isHls(media.url)) {
             sessionState.update { it.copy(notice = "Audio switching isn't available for HLS streams.") }
             return
         }
         castJob?.cancel()
         pollJob?.cancel()
         castJob = scope.launch {
+            anchorPosition(startMs)
+            seekHoldUntil = SystemClock.elapsedRealtime() + SEEK_HOLD_MS
             sessionState.update {
                 it.copy(
                     status = CastStatus.Buffering,
@@ -439,26 +526,7 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
                 )
             }
             try {
-                val ip = localAddressFor(device.host)
-                    ?: throw IOException("Couldn't find this phone's Wi-Fi address. Are you on the same network?")
-                val playUrl = proxy.registerRemux(media.url, media.headers, ip, audioIndex, startMs)
-                stopAndWait(device)
-                retrying {
-                    control(
-                        device.avTransport,
-                        "SetAVTransportURI",
-                        listOf(
-                            "InstanceID" to "0",
-                            "CurrentURI" to playUrl,
-                            "CurrentURIMetaData" to buildDidl(media.title, playUrl, REMUX_MIME, DLNA_REMUX_FEATURES),
-                        ),
-                    )
-                }
-                retrying { control(device.avTransport, "Play", listOf("InstanceID" to "0", "Speed" to "1")) }
-                remuxActive = true
-                remuxOffsetMs = startMs
-                remuxAudioIndex = audioIndex
-                startPolling(device, 0L)
+                playRemux(device, media, audioIndex, startMs, verify = false)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -469,6 +537,55 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
         }
     }
 
+    /** Loads the remuxed MKV on the renderer and starts polling it. Throws if it can't be started. */
+    private suspend fun playRemux(
+        device: UpnpDevice,
+        media: CastMedia,
+        audioIndex: Int,
+        startMs: Long,
+        verify: Boolean,
+    ) {
+        val ip = localAddressFor(device.host)
+            ?: throw IOException("Couldn't find this phone's Wi-Fi address. Are you on the same network?")
+        if (verify) {
+            // Make sure the source can really be remuxed before the renderer is pointed at it.
+            withContext(Dispatchers.IO) {
+                val probe = MkvAudioRemuxer(media.url, media.headers, audioIndex, startMs)
+                try {
+                    probe.open()
+                } finally {
+                    runCatching { probe.close() }
+                }
+            }
+        }
+        val playUrl = proxy.registerRemux(media.url, media.headers, ip, audioIndex, startMs)
+        stopAndWait(device)
+        retrying {
+            control(
+                device.avTransport,
+                "SetAVTransportURI",
+                listOf(
+                    "InstanceID" to "0",
+                    "CurrentURI" to playUrl,
+                    "CurrentURIMetaData" to buildDidl(media.title, playUrl, REMUX_MIME, DLNA_REMUX_FEATURES),
+                ),
+            )
+        }
+        retrying { control(device.avTransport, "Play", listOf("InstanceID" to "0", "Speed" to "1")) }
+        remuxActive = true
+        remuxOffsetMs = startMs
+        remuxAudioIndex = audioIndex
+        sessionState.update {
+            it.copy(
+                status = CastStatus.Buffering,
+                audioSwitchSupported = true,
+                audioTrackPosition = audioIndex,
+                positionMs = startMs,
+            )
+        }
+        startPolling(device, 0L)
+    }
+
     /**
      * Disconnects and rebuilds the whole engine: ends the session, drops every cached renderer and the
      * relay, then starts discovery again from scratch so the next cast begins clean.
@@ -477,18 +594,21 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
         val device = activeDevice
         castJob?.cancel()
         pollJob?.cancel()
+        seekJob?.cancel()
         activeDevice = null
         lastMedia = null
         remuxActive = false
         remuxOffsetMs = 0L
         remuxAudioIndex = 0
+        seekHoldUntil = 0L
+        anchorPosition(0L)
         sessionState.value = CastSessionState()
         val oldProxy = proxy
         proxy = CastProxyServer()
         val oldDiscovery = discoveryJob
         discoveryJob = null
         scope.launch {
-            if (device != null) runCatching { control(device.avTransport, "Stop", INSTANCE) }
+            if (device != null) runCatching { control(device.avTransport, "Stop", INSTANCE, 3_000) }
             runCatching { oldProxy.clear() }
             runCatching { oldDiscovery?.cancelAndJoin() }
             devices.clear()
@@ -527,12 +647,19 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
         throw last ?: IOException("The renderer didn't respond.")
     }
 
-    /** Stops playback and waits (briefly) until the renderer reports it is idle before loading new media. */
+    /**
+     * Stops playback and waits (briefly) until the renderer reports it is idle before loading new media.
+     * Capped at a few seconds in total so a renderer that answers slowly can't keep "Connecting" up.
+     */
     private suspend fun stopAndWait(device: UpnpDevice) {
-        runCatching { control(device.avTransport, "Stop", INSTANCE) }
-        repeat(10) {
+        runCatching { control(device.avTransport, "Stop", INSTANCE, 3_000) }
+        val deadline = SystemClock.elapsedRealtime() + 4_000L
+        while (SystemClock.elapsedRealtime() < deadline) {
             val state = runCatching {
-                tag(control(device.avTransport, "GetTransportInfo", INSTANCE), "CurrentTransportState")?.uppercase()
+                tag(
+                    control(device.avTransport, "GetTransportInfo", INSTANCE, 2_000),
+                    "CurrentTransportState",
+                )?.uppercase()
             }.getOrNull()
             if (state == null || state == "STOPPED" || state == "NO_MEDIA_PRESENT") return
             delay(300L)
@@ -544,6 +671,7 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
             device.avTransport,
             "Seek",
             listOf("InstanceID" to "0", "Unit" to "REL_TIME", "Target" to formatTime(positionMs)),
+            POLL_TIMEOUT_MS,
         )
     }
 
@@ -552,61 +680,84 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
         pollJob = scope.launch {
             var failures = 0
             var reconnecting = false
-            var pendingSeek: Long? = startPositionMs.takeIf { it > 3_000L }
-            val volume = readVolume(device)
-            if (volume != null) sessionState.update { it.copy(volume = volume) }
+            var pendingSeek: Long? = if (remuxActive) null else startPositionMs.takeIf { it > 3_000L }
+            // The volume read must never hold up the first status poll.
+            launch {
+                val volume = readVolume(device)
+                if (volume != null) sessionState.update { it.copy(volume = volume) }
+            }
             while (isActive) {
-                try {
-                    val transport = control(device.avTransport, "GetTransportInfo", INSTANCE)
-                    val position = control(device.avTransport, "GetPositionInfo", INSTANCE)
-                    failures = 0
-                    if (reconnecting) {
-                        reconnecting = false
-                        sessionState.update {
-                            if (it.notice?.startsWith("Reconnecting") == true) it.copy(notice = null) else it
-                        }
-                    }
-                    val status = when (tag(transport, "CurrentTransportState")?.uppercase()) {
-                        "PLAYING" -> CastStatus.Playing
-                        "PAUSED_PLAYBACK", "PAUSED_RECORDING" -> CastStatus.Paused
-                        "STOPPED", "NO_MEDIA_PRESENT" -> CastStatus.Stopped
-                        else -> CastStatus.Buffering
-                    }
-                    val target = pendingSeek
-                    if (target != null && status == CastStatus.Playing) {
-                        runCatching { seekInternal(device, target) }
-                        pendingSeek = null
-                    }
-                    // A remux restarts its timeline at 0, so add back where in the video it began.
-                    val offset = if (remuxActive) remuxOffsetMs else 0L
-                    val positionMs = parseTime(tag(position, "RelTime")) + offset
-                    val reportedDuration = parseTime(tag(position, "TrackDuration"))
-                    val durationMs = if (reportedDuration > 0L) reportedDuration + offset else 0L
-                    sessionState.update { current ->
-                        if (current.renderer?.id == device.renderer.id) {
-                            current.copy(status = status, positionMs = positionMs, durationMs = durationMs)
-                        } else {
-                            current
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
+                // Only the transport state decides whether the renderer is reachable. A failed position read
+                // (common while a renderer is busy pulling a stream) is simply skipped, never "lost connection".
+                val transport = runCatching { control(device.avTransport, "GetTransportInfo", INSTANCE, POLL_TIMEOUT_MS) }
+                if (!isActive) break
+                if (transport.isFailure) {
                     failures++
-                    if (failures >= 5 && !reconnecting) {
+                    if (failures >= 8 && !reconnecting) {
                         reconnecting = true
+                        val why = transport.exceptionOrNull()?.message?.take(80)
                         sessionState.update {
-                            it.copy(status = CastStatus.Buffering, notice = "Reconnecting to the renderer…")
+                            it.copy(
+                                status = CastStatus.Buffering,
+                                notice = "Reconnecting to the renderer…" + (why?.let { w -> " ($w)" } ?: ""),
+                            )
                         }
                     }
-                    if (failures >= 40) {
+                    if (failures >= 60) {
                         sessionState.update {
                             it.copy(status = CastStatus.Error, notice = "Lost connection to the renderer.")
                         }
                         break
                     }
+                    delay(2_000L)
+                    continue
                 }
-                delay(if (failures >= 5) 2_000L else 1_000L)
+                failures = 0
+                if (reconnecting) {
+                    reconnecting = false
+                    sessionState.update {
+                        if (it.notice?.startsWith("Reconnecting") == true) it.copy(notice = null) else it
+                    }
+                }
+                val status = when (tag(transport.getOrThrow(), "CurrentTransportState")?.uppercase()) {
+                    "PLAYING" -> CastStatus.Playing
+                    "PAUSED_PLAYBACK", "PAUSED_RECORDING" -> CastStatus.Paused
+                    "STOPPED", "NO_MEDIA_PRESENT" -> CastStatus.Stopped
+                    else -> CastStatus.Buffering
+                }
+                val target = pendingSeek
+                if (target != null && status == CastStatus.Playing) {
+                    runCatching { seekInternal(device, target) }
+                    anchorPosition(target, playing = true)
+                    seekHoldUntil = SystemClock.elapsedRealtime() + SEEK_HOLD_MS
+                    pendingSeek = null
+                }
+                val position = runCatching {
+                    control(device.avTransport, "GetPositionInfo", INSTANCE, POLL_TIMEOUT_MS)
+                }.getOrNull()
+
+                // A remux restarts its timeline at 0, so add back where in the video it began.
+                val offset = if (remuxActive) remuxOffsetMs else 0L
+                val rel = position?.let { parseTime(tag(it, "RelTime")) } ?: 0L
+                val held = SystemClock.elapsedRealtime() < seekHoldUntil
+                val reported = if (rel > 0L && !held) rel + offset else null
+                val knownDuration = lastMedia?.durationMs ?: 0L
+                val reportedDuration = position?.let { parseTime(tag(it, "TrackDuration")) } ?: 0L
+                val durationMs = when {
+                    knownDuration > 0L -> knownDuration
+                    reportedDuration > 0L -> reportedDuration + offset
+                    else -> 0L
+                }
+                var positionMs = tickPosition(status == CastStatus.Playing, reported)
+                if (durationMs > 0L && positionMs > durationMs) positionMs = durationMs
+                sessionState.update { current ->
+                    if (current.renderer?.id == device.renderer.id) {
+                        current.copy(status = status, positionMs = positionMs, durationMs = durationMs)
+                    } else {
+                        current
+                    }
+                }
+                delay(1_000L)
             }
         }
     }
@@ -615,7 +766,7 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
         val rendering = device.rendering ?: return null
         return runCatching {
             tag(
-                control(rendering, "GetVolume", listOf("InstanceID" to "0", "Channel" to "Master")),
+                control(rendering, "GetVolume", listOf("InstanceID" to "0", "Channel" to "Master"), POLL_TIMEOUT_MS),
                 "CurrentVolume",
             )?.toIntOrNull()
         }.getOrNull()
@@ -667,7 +818,12 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
 
     // ---------------------------------------------------------------- SOAP / XML helpers
 
-    private fun control(service: UpnpService, action: String, args: List<Pair<String, String>>): String {
+    private fun control(
+        service: UpnpService,
+        action: String,
+        args: List<Pair<String, String>>,
+        timeoutMs: Int = 8_000,
+    ): String {
         val body = buildString {
             append("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
             append("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" ")
@@ -680,8 +836,8 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
         try {
             connection.requestMethod = "POST"
             connection.doOutput = true
-            connection.connectTimeout = 5_000
-            connection.readTimeout = 8_000
+            connection.connectTimeout = minOf(5_000, timeoutMs)
+            connection.readTimeout = timeoutMs
             connection.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
             connection.setRequestProperty("SOAPACTION", "\"${service.type}#$action\"")
             connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
