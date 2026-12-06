@@ -29,6 +29,14 @@ internal class MkvAudioRemuxer(
     private var audioTrack = -1
     private var headerBytes: ByteArray = ByteArray(0)
 
+    /**
+     * Called once, just before the first cluster is written, with the position in the source video (ms)
+     * of the keyframe the stream really begins at. A seek lands on the keyframe at or before the wanted
+     * spot, so this is what the renderer's clock has to be offset by.
+     */
+    @Volatile
+    var onStreamStart: ((Long) -> Unit)? = null
+
     fun open() {
         val ex = MediaExtractor()
         extractor = ex
@@ -117,6 +125,7 @@ internal class MkvAudioRemuxer(
                     continue
                 }
                 baseUs = timeUs
+                runCatching { onStreamStart?.invoke(baseUs / 1000L) }
             }
             val tsMs = (timeUs - baseUs) / 1000L
             if (!isVideo && tsMs < 0L) {
