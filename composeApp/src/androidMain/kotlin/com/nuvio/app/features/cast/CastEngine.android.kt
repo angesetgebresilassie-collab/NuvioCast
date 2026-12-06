@@ -49,9 +49,29 @@ private val AUDIO_ACTION = Regex("(?i)audio[_]?(track|stream)|^(set|select)audio
 /** Status polls use short timeouts so one slow answer never freezes the whole session. */
 private const val POLL_TIMEOUT_MS = 4_000
 private const val SEEK_HOLD_MS = 2_500L
-private const val REMUX_SEEK_DEBOUNCE_MS = 400L
+
+/** A burst of seek-bar releases becomes one restart of the remuxed stream. */
+private const val REMUX_SEEK_DEBOUNCE_MS = 200L
+
+/** Waiting between status polls once the renderer has stopped answering. */
+private const val POLL_RETRY_MS = 2_000L
+
+/** Network-level poll failures in a row before "Reconnecting…" is shown. */
+private const val RECONNECT_AFTER_FAILURES = 3
+
+/** Network-level poll failures in a row before the session is given up. */
+private const val LOST_AFTER_FAILURES = 30
+
+/** Play right after a new URI is refused by many renderers until they settle. */
+private const val PLAY_ATTEMPTS = 6
 
 private class UpnpService(val type: String, val controlUrl: String, val scpdUrl: String?)
+
+/**
+ * The renderer answered, but with an HTTP/UPnP error (many receivers fault status queries while idle or
+ * while switching media). It is alive: only network-level failures mean it is unreachable.
+ */
+private class SoapFaultException(message: String) : IOException(message)
 
 private class AudioAction(
     val service: UpnpService,
@@ -72,6 +92,10 @@ private class UpnpDevice(
 
     @Volatile
     var capabilitiesLoaded = false
+
+    /** A media URI was accepted before: later loads (seek, audio change) can skip the slow Stop. */
+    @Volatile
+    var hasLoaded = false
 }
 
 @Composable
@@ -88,13 +112,18 @@ actual fun rememberCastEngine(): CastEngine {
  * remuxes the source to MKV with the chosen audio track ([MkvAudioRemuxer]) and recasts it from the
  * current position. When the caller asks for a preferred audio track (e.g. English) the cast starts as
  * that remux straight away, so the renderer never plays the wrong track first.
+ *
+ * Renderers are fragile, so every SOAP call goes through [control], which runs one call at a time.
  */
 internal class UpnpCastEngine private constructor(private val appContext: Context) : CastEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val devices = ConcurrentHashMap<String, UpnpDevice>()
 
+    // One SOAP call at a time: status polls, seeks and volume changes never interleave on the renderer.
+    private val soapLock = Any()
+
     @Volatile
-    private var proxy = CastProxyServer()
+    private var proxy = newProxy()
 
     private val rendererState = MutableStateFlow<List<CastRenderer>>(emptyList())
     private val sessionState = MutableStateFlow(CastSessionState())
@@ -134,6 +163,17 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
 
     @Volatile
     private var seekHoldUntil = 0L
+
+    private fun newProxy(): CastProxyServer =
+        CastProxyServer().also { it.streamStartListener = ::onRemuxStreamStart }
+
+    /**
+     * The relay says where in the video the current remux stream really began. A seek lands on the keyframe
+     * at or before the wanted spot, so the renderer's clock (which counts from there) is offset by that.
+     */
+    private fun onRemuxStreamStart(mediaMs: Long) {
+        if (remuxActive) remuxOffsetMs = mediaMs
+    }
 
     @Synchronized
     private fun anchorPosition(ms: Long, playing: Boolean = false) {
@@ -284,6 +324,8 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
             remuxOffsetMs = 0L
             remuxAudioIndex = 0
             seekHoldUntil = 0L
+            // A brand-new cast always stops the renderer first; only restarts of the same cast skip it.
+            device.hasLoaded = false
             anchorPosition(media.startPositionMs)
             sessionState.value = CastSessionState(
                 renderer = device.renderer,
@@ -313,18 +355,7 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
                 }
                 if (!started) {
                     val (playUrl, mime) = prepare(media, device)
-                    stopAndWait(device)
-                    retrying {
-                        control(
-                            device.avTransport,
-                            "SetAVTransportURI",
-                            listOf(
-                                "InstanceID" to "0",
-                                "CurrentURI" to playUrl,
-                                "CurrentURIMetaData" to buildDidl(media.title, playUrl, mime),
-                            ),
-                        )
-                    }
+                    loadUri(device, playUrl, buildDidl(media.title, playUrl, mime))
                     retrying { control(device.avTransport, "Play", listOf("InstanceID" to "0", "Speed" to "1")) }
                     // Always switchable: a UPnP audio action when the renderer has one, otherwise the MKV remux.
                     sessionState.update { it.copy(status = CastStatus.Buffering, audioSwitchSupported = true) }
@@ -559,22 +590,15 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
             }
         }
         val playUrl = proxy.registerRemux(media.url, media.headers, ip, audioIndex, startMs)
-        stopAndWait(device)
-        retrying {
-            control(
-                device.avTransport,
-                "SetAVTransportURI",
-                listOf(
-                    "InstanceID" to "0",
-                    "CurrentURI" to playUrl,
-                    "CurrentURIMetaData" to buildDidl(media.title, playUrl, REMUX_MIME, DLNA_REMUX_FEATURES),
-                ),
-            )
-        }
-        retrying { control(device.avTransport, "Play", listOf("InstanceID" to "0", "Speed" to "1")) }
+        // Set before the renderer can fetch the stream: the relay reports the stream's real first
+        // keyframe through onRemuxStreamStart as soon as that happens, and that must not be overwritten.
         remuxActive = true
         remuxOffsetMs = startMs
         remuxAudioIndex = audioIndex
+        loadUri(device, playUrl, buildDidl(media.title, playUrl, REMUX_MIME, DLNA_REMUX_FEATURES))
+        retrying(attempts = PLAY_ATTEMPTS) {
+            control(device.avTransport, "Play", listOf("InstanceID" to "0", "Speed" to "1"))
+        }
         sessionState.update {
             it.copy(
                 status = CastStatus.Buffering,
@@ -584,6 +608,36 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
             )
         }
         startPolling(device, 0L)
+    }
+
+    /**
+     * Points the renderer at a new URI. The first load of a cast stops the renderer first. After that the
+     * new URI is sent straight away, so a seek or audio change costs no Stop and no wait; only if the
+     * renderer refuses it does this fall back to Stop and retry.
+     */
+    private suspend fun loadUri(device: UpnpDevice, uri: String, metadata: String) {
+        val args = listOf(
+            "InstanceID" to "0",
+            "CurrentURI" to uri,
+            "CurrentURIMetaData" to metadata,
+        )
+        if (device.hasLoaded) {
+            val direct = try {
+                control(device.avTransport, "SetAVTransportURI", args)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            if (direct) {
+                device.hasLoaded = true
+                return
+            }
+        }
+        stopAndWait(device)
+        retrying { control(device.avTransport, "SetAVTransportURI", args) }
+        device.hasLoaded = true
     }
 
     /**
@@ -604,7 +658,7 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
         anchorPosition(0L)
         sessionState.value = CastSessionState()
         val oldProxy = proxy
-        proxy = CastProxyServer()
+        proxy = newProxy()
         val oldDiscovery = discoveryJob
         discoveryJob = null
         scope.launch {
@@ -681,21 +735,37 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
             var failures = 0
             var reconnecting = false
             var pendingSeek: Long? = if (remuxActive) null else startPositionMs.takeIf { it > 3_000L }
+
+            fun clearReconnectNotice() {
+                reconnecting = false
+                sessionState.update {
+                    if (it.notice?.startsWith("Reconnecting") == true) it.copy(notice = null) else it
+                }
+            }
+
             // The volume read must never hold up the first status poll.
             launch {
                 val volume = readVolume(device)
                 if (volume != null) sessionState.update { it.copy(volume = volume) }
             }
             while (isActive) {
-                // Only the transport state decides whether the renderer is reachable. A failed position read
-                // (common while a renderer is busy pulling a stream) is simply skipped, never "lost connection".
+                // Only an unanswered transport query means the renderer is unreachable. A failed position read
+                // (common while a renderer is busy pulling a stream) is simply skipped, and so is an error
+                // reply: many renderers fault status queries while idle or switching media, but they are there.
                 val transport = runCatching { control(device.avTransport, "GetTransportInfo", INSTANCE, POLL_TIMEOUT_MS) }
                 if (!isActive) break
                 if (transport.isFailure) {
+                    val error = transport.exceptionOrNull()
+                    if (error is SoapFaultException) {
+                        failures = 0
+                        if (reconnecting) clearReconnectNotice()
+                        delay(POLL_RETRY_MS)
+                        continue
+                    }
                     failures++
-                    if (failures >= 8 && !reconnecting) {
+                    if (failures >= RECONNECT_AFTER_FAILURES && !reconnecting) {
                         reconnecting = true
-                        val why = transport.exceptionOrNull()?.message?.take(80)
+                        val why = error?.message?.take(80)
                         sessionState.update {
                             it.copy(
                                 status = CastStatus.Buffering,
@@ -703,22 +773,17 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
                             )
                         }
                     }
-                    if (failures >= 60) {
+                    if (failures >= LOST_AFTER_FAILURES) {
                         sessionState.update {
                             it.copy(status = CastStatus.Error, notice = "Lost connection to the renderer.")
                         }
                         break
                     }
-                    delay(2_000L)
+                    delay(POLL_RETRY_MS)
                     continue
                 }
                 failures = 0
-                if (reconnecting) {
-                    reconnecting = false
-                    sessionState.update {
-                        if (it.notice?.startsWith("Reconnecting") == true) it.copy(notice = null) else it
-                    }
-                }
+                if (reconnecting) clearReconnectNotice()
                 val status = when (tag(transport.getOrThrow(), "CurrentTransportState")?.uppercase()) {
                     "PLAYING" -> CastStatus.Playing
                     "PAUSED_PLAYBACK", "PAUSED_RECORDING" -> CastStatus.Paused
@@ -818,12 +883,13 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
 
     // ---------------------------------------------------------------- SOAP / XML helpers
 
+    /** One SOAP call at a time (see [soapLock]). An HTTP error reply is a [SoapFaultException]. */
     private fun control(
         service: UpnpService,
         action: String,
         args: List<Pair<String, String>>,
         timeoutMs: Int = 8_000,
-    ): String {
+    ): String = synchronized(soapLock) {
         val body = buildString {
             append("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
             append("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" ")
@@ -846,9 +912,9 @@ internal class UpnpCastEngine private constructor(private val appContext: Contex
             val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {
                 val reason = tag(text, "errorDescription") ?: text.take(120)
-                throw IOException("Renderer refused $action ($code): $reason")
+                throw SoapFaultException("Renderer refused $action ($code): $reason")
             }
-            return text
+            text
         } finally {
             connection.disconnect()
         }
