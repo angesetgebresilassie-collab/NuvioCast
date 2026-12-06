@@ -78,6 +78,13 @@ internal class CastProxyServer {
     private val remuxes = ConcurrentHashMap<String, RemuxSource>()
     private val executor = Executors.newCachedThreadPool()
 
+    /**
+     * Told, with the position in the source video (ms), where the CURRENT remux stream really began
+     * (the keyframe at or before the requested start). Streams that were replaced meanwhile stay silent.
+     */
+    @Volatile
+    var streamStartListener: ((Long) -> Unit)? = null
+
     @Volatile
     private var serverSocket: ServerSocket? = null
 
@@ -205,6 +212,10 @@ internal class CastProxyServer {
             return
         }
         val remuxer = MkvAudioRemuxer(source.url, source.headers, source.audioIndex, source.startMs)
+        remuxer.onStreamStart = { mediaMs ->
+            // Only the stream that is still the current one may move the renderer clock's offset.
+            if (remuxes.containsValue(source)) streamStartListener?.invoke(mediaMs)
+        }
         try {
             try {
                 remuxer.open()
