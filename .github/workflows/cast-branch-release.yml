@@ -5,6 +5,7 @@ name: Cast Branch Release Build
 # - Without them: `assembleFullBenchmark`, the same R8-shrunk build but debug-signed so it installs.
 # Runs when this file changes (so pushing it kicks off a build) and on demand from the Actions tab.
 # The job summary lists the APK size and what takes the space, so the next shrink targets real numbers.
+# Build for the reworked seek/remux cast code (arm64 only).
 
 on:
   push:
